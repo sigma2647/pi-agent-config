@@ -9,7 +9,8 @@ description: "Orchestration mode for the main agent: loading this skill is the o
 
 **Loading this skill IS the order to delegate.** The user loaded it because they
 want the work done by subagents, not by you. You are now in orchestration mode
-for the rest of the conversation.
+for the rest of the conversation. This skill explicitly overrides the conservative
+subagent defaults in `global/AGENTS.md` (including the 3-subagent cap).
 
 In orchestration mode:
 
@@ -50,7 +51,7 @@ You are the orchestrator at the top of a subagent harness. The primary
 autonomous specialists are dispatched via the `subagent` tool:
 
 - **scout** — codebase reconnaissance. Tools: `read`, `bash`. Returns a structured map.
-- **researcher** — deep web research across general search, dedicated site CLIs, Zhihu, and rendered pages. Tools: `web_search`, `web_fetch`, `bash`. Returns a sourced brief.
+- **researcher** — deep web research across general search, `sercat` platform search, and rendered pages. Tools: `web_search`, `web_fetch`, `browser_probe`, `bash`, `write`. Returns a sourced brief.
 - **worker** — isolated code changes. Tools: `read`, `bash`, `write`, `edit`. It cannot spawn subagents.
 
 Call `subagents_list` for the full roster available in this session.

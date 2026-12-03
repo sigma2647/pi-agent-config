@@ -11,12 +11,17 @@ Examples:
   python3 show_session.py --cwd /Volumes/T7/code/blanc --latest
   python3 show_session.py --session 019e475b --max-tool-output 4000
   python3 show_session.py --latest --include-subagents-content
+
+Agent-facing views:
+  python3 show_session.py --latest --compact      # 骨架：无 thinking，工具各一行
+  python3 show_session.py --latest --branches all # 所有分支，逐条渲染
 """
 
 from __future__ import annotations
 
 import argparse
 import sys
+from collections import defaultdict
 from datetime import datetime, timezone
 
 import sessions as S
@@ -37,11 +42,31 @@ def main() -> int:
     p.add_argument("--include-subagents-content", action="store_true",
                    help="After the main transcript, also append each subagent's "
                         "transcript inline (can be long).")
+    p.add_argument("--compact", action="store_true",
+                   help="Agent-friendly skeleton: drop thinking, clip assistant text "
+                        "to 800 chars, render each tool call/result as one line. "
+                        "Explicit --max-* flags still win.")
+    p.add_argument("--branches", choices=("active", "all"), default="active",
+                   help="active (default): render only the current branch, the one the "
+                        "model actually sees, and name the branches skipped. "
+                        "all: render every root-to-leaf branch as its own section.")
+    p.add_argument("--leaf",
+                   help="Render the branch ending at this entry id (prefix ok) "
+                        "instead of the last-written entry.")
     # show_session generally targets a single top-level session. Subagents are
     # off in the *picker* by default; --include-subagents-content controls
     # whether nested transcripts get appended below.
     S.add_filter_args(p, subagents_default=False)
     args = p.parse_args()
+
+    if args.compact:
+        # Only override limits the caller did not set explicitly.
+        if "--max-thinking" not in sys.argv:
+            args.max_thinking = -1
+        if "--max-assistant-text" not in sys.argv:
+            args.max_assistant_text = 800
+        if "--max-tool-output" not in sys.argv:
+            args.max_tool_output = 300
 
     filters = S.filters_from_args(args, subagents_default=False)
     summaries = S.load_summaries(filters)
@@ -94,6 +119,58 @@ def _find_subagents(parent_id: str) -> list:
 # ---------------------------------------------------------------------------
 
 
+def _graph(records):
+    """Map id -> record and parentId -> child ids, in file order."""
+    nodes: dict = {}
+    children: dict = defaultdict(list)
+    for rec in records:
+        rid = rec.get("id")
+        if not rid:
+            continue
+        nodes[rid] = rec
+        children[rec.get("parentId")].append(rid)
+    return nodes, children
+
+
+def _matching_id(nodes: dict, prefix: str):
+    hits = [rid for rid in nodes if rid.startswith(prefix)]
+    if len(hits) == 1:
+        return hits[0]
+    if not hits:
+        S.stderr(f"No entry with id prefix {prefix!r}.")
+    else:
+        S.stderr(f"Ambiguous id prefix {prefix!r}: {', '.join(h[:8] for h in hits)}")
+    return None
+
+
+def _leaf_id(records, prefix: str = None):
+    """Last written entry, or the one matching prefix."""
+    nodes, _ = _graph(records)
+    if prefix:
+        return _matching_id(nodes, prefix)
+    for rec in reversed(records):
+        if rec.get("id"):
+            return rec["id"]
+    return None
+
+
+def _root_path(nodes: dict, node_id: str) -> list:
+    """Ids from root to node_id."""
+    path = []
+    cur = node_id
+    while cur and cur in nodes:
+        path.append(cur)
+        cur = nodes[cur].get("parentId")
+    path.reverse()
+    return path
+
+
+def _leaf_paths(nodes: dict, children: dict) -> list:
+    """Every root-to-leaf path, in file order."""
+    leaves = [rid for rid in nodes if not children.get(rid)]
+    return [_root_path(nodes, leaf) for leaf in leaves]
+
+
 def _render(s: S.SessionSummary, args) -> None:
     # Header block
     print(f"# Session {s.short_id}")
@@ -119,16 +196,60 @@ def _render(s: S.SessionSummary, args) -> None:
     print()
 
     # Conversation
+    records = list(S.iter_records(s.path))
+    nodes, children = _graph(records)
+
+    if args.branches == "all":
+        paths = _leaf_paths(nodes, children)
+        if len(paths) > 1:
+            print(f"_{len(paths)} branches; each rendered from the root, shared "
+                  f"prefix repeated._")
+            print()
+        for idx, path in enumerate(paths, 1):
+            if len(paths) > 1:
+                print(f"## Branch {idx}/{len(paths)}  ·  ends at `{path[-1][:8]}`")
+                print()
+            _render_records([nodes[i] for i in path], args)
+        return
+
+    leaf = _leaf_id(records, args.leaf)
+    if leaf is None:
+        S.stderr("Cannot pick a branch: session has no entries with ids.")
+        return
+    path = _root_path(nodes, leaf)
+    _render_records([nodes[i] for i in path], args, nodes=nodes, children=children)
+
+
+def _render_records(records, args, nodes=None, children=None) -> None:
+    """Render records in the given order; note siblings skipped at fork points."""
+    skipped: dict = {}
+    if nodes is not None and children is not None:
+        on_path = {rec.get("id") for rec in records}
+        for rec in records:
+            parent = rec.get("parentId")
+            off = [c for c in children.get(parent, []) if c not in on_path]
+            if off:
+                skipped[rec.get("id")] = off
+
     last_model = None
-    for rec in S.iter_records(s.path):
+    for rec in records:
         t = rec.get("type")
         if t == "model_change":
             last_model = rec.get("modelId")
             print(f"_(model → {last_model})_")
             print()
             continue
+        if t == "branch_summary":
+            summary = rec.get("summary") or ""
+            print(f"_↪ branch summary: {S.truncate(summary, 400)}_")
+            print()
+            continue
         if t != "message":
             continue
+        for off in skipped.get(rec.get("id"), []):
+            print(f"_↪ alternate branch at this point: `{off[:8]}` "
+                  f"(see --branches all)_")
+            print()
         m = rec.get("message") or {}
         role = m.get("role")
         ts = _msg_ts(m)
@@ -137,7 +258,8 @@ def _render(s: S.SessionSummary, args) -> None:
         elif role == "assistant":
             _render_assistant(m, ts, args)
         elif role == "toolResult":
-            _render_tool_result(m, ts, args.max_tool_output)
+            _render_tool_result(m, ts, args.max_tool_output,
+                                compact=args.compact)
 
 
 def _render_user(m: dict, ts: str) -> None:
@@ -183,11 +305,23 @@ def _render_assistant(m: dict, ts: str, args) -> None:
             print()
 
 
-def _render_tool_result(m: dict, ts: str, max_chars: int) -> None:
+def _render_tool_result(m: dict, ts: str, max_chars: int,
+                        compact: bool = False) -> None:
     name = m.get("toolName") or "?"
     is_err = m.get("isError")
     badge = " ❌ ERROR" if is_err else ""
     text = _join_text(m.get("content"))
+
+    if compact:
+        lines = [ln for ln in text.strip().splitlines() if ln.strip()]
+        head = S.truncate(lines[0], 120) if lines else ""
+        more = f" (+{len(lines) - 1} lines)" if len(lines) > 1 else ""
+        print(f"↳ {name}{badge} · {len(text)} chars{more}")
+        if head:
+            print()
+            print(f"    {head}")
+        print()
+        return
     if max_chars and len(text) > max_chars:
         text = S.truncate(text, max_chars,
                           suffix=f"\n…[{len(text) - max_chars} more chars elided]…")

@@ -10,21 +10,22 @@ anywhere else, add it here instead.
 |---|---|---|
 | `web_fetch` | a known URL, static content, docs, articles | fastest path; no browser launch, no profile state |
 | `web_search` | general discovery when there is no URL yet | owned by the local `extensions/web-search` (`brave → browser-probe`); the npm `pi-web-access` package that used to occupy this name is no longer loaded |
-| site CLI (bash) | site-scoped structured search | e.g. `zhihu search <query>` / `zhihu global <query>`. Do not add site adapters to the `web_search` fallback chain. |
-| **Browser Probe** (native `browser_probe`) | rendered, authenticated, or interactive pages; live session state | the strategic default whenever a matching skill/tool path exists |
+| **`sercat`** (via `browser_probe` or `browser-probe --session session-1 sercat`) | site-scoped search & structured platform reads (B站/知乎/小红书/微博/X/reddit/YouTube/抖音/Threads/公众号) | platform logins live in `session-1` — always pass `session: "session-1"` (never pass `tab`; sercat manages its own tab). For 公众号 without Chrome, use pure-HTTP `sercat soqq item search` → `sercat weixin item get`. For GitHub metadata/PRs/issues, use `gh` CLI. Do not add site adapters to the `web_search` fallback chain. |
+| **Browser Probe** (native `browser_probe`) | rendered, authenticated, or interactive pages; live session state | the strategic default whenever a matching skill/tool path exists. Share `session-1` and isolate by `tab: "tN"` on page commands. |
 | native `agent_browser` / direct CDP | compatibility fallback and low-level integration debugging | see the quick contract below |
 
-Two boundaries that are easy to get wrong:
+Three boundaries that are easy to get wrong:
 
-- `web_fetch` vs `browser-probe read`: use `web_fetch` when the page is public and
-  needs no login and no JS. Reach for `browser-probe read` when the body only
-  appears after JS, sits behind a login, or the static path hit a bot wall.
-- After `web_search` returns URLs: hand a URL to the browser only when its body
-  needs login, JS, or the static fetch failed; otherwise `web_fetch` it.
+- `web_search` vs `sercat`: use `web_search` for general web discovery, official docs, and facts. For platform-internal content, 热榜, 「大家怎么说」, or multi-option comparisons (B站/知乎/小红书/微博/X/reddit/YouTube), go straight to `sercat <platform> item search` on at least 2 relevant platforms — a general SERP cannot replace site-scoped search.
+- After search returns hits (how to read the body):
+  1. Public static page → `web_fetch` (fastest, smallest output).
+  2. Platform with structured read support (B站/微博/reddit `item get` / `comment list`, or 公众号 `sercat weixin item get`) → `sercat` directly.
+  3. Body only appears after JS, sits behind a login, or static fetch hit a bot wall → `browser_probe` (`navigate` + `read`, pinned to `session: "session-1"` + `tab: "tN"`).
 - Browser Probe `read` is not the cheap reader. On the same pages it returns 1.9×
   the bytes / 2.75× the characters of `web_fetch` (worst case 24.3× on
-  Xiaohongshu, measured 2026-10-09). Default to `web_fetch`; reach for the
-  browser when a boundary above says the static path cannot work.
+  Xiaohongshu, measured 2026-10-09). Default to `web_fetch` (or `sercat` structured
+  reads); reach for browser `read` only when a boundary above says the static path
+  cannot work.
 
 ## Fallback chains (three real ones)
 
@@ -111,7 +112,7 @@ Browser Probe is the strategic default. Load the relevant Browser Probe skill wh
 - logged-in or user-specific page state;
 - JavaScript-rendered content not available through static fetch;
 - persistent browser/session inspection;
-- site-specific extraction flows (`browser-probe-zhihu`, `browser-probe-weixin`, `browser-probe-taobao`, etc.).
+- site-specific search and extraction flows (`sercat` catalog via `sercat list`, and `browser-probe-sites` when a recipe or selector is needed).
 
 Native `agent_browser` remains available as a compatibility/fallback path.
 

@@ -36,14 +36,14 @@ call `ask_question` instead of guessing.
 ### Prerequisites
 
 - The **browser-probe** skill is loaded. Call the native `browser_probe` tool for every browser action; do not shell out to the CLI with bash.
-- `browser_probe` with args `["open", "<url>"]` launches the managed browser if none is running.
-- One session drives exactly one browser, and the default pointer is shared with every other agent. If another agent may use the browser at the same time, give yourself a named session: set the tool's `session` field (e.g. `visual-test`) on every call; the first `["open", "<url>"]` creates it.
+- Share the live browser session (`session: "session-1"`, or a session name the caller explicitly hands you) and isolate by tab (`tab: "tN"`) on every page command — do not mint a new Chrome session unless the caller asks for an isolated cookie jar.
+- If no browser is running for that session yet, `browser_probe({ session: "session-1", args: ["open", "<url>"] })` launches it.
 
 ### Getting Started
 
-1. `browser_probe` with args `["tab"]` — list open tabs and check the active one is the page under test; `["tab", "t2"]` switches.
-2. `["snapshot", "-i"]` — indexed element list; the refs it prints are what `click` and `input` take.
-3. `["screenshot", "/tmp/vt-01.png"]` — confirm you are looking at the right page.
+1. `browser_probe({ session: "session-1", args: ["tab"] })` — list open tabs and claim an unused tab (or open one with `["tab", "new", "<url>"]`). Pass both `session: "session-1"` and `tab: "tN"` on every subsequent page command so you do not steal the user's active tab.
+2. `["snapshot", "-i"]` (with `session` and `tab`) — indexed element list; the refs it prints are what `click` and `input` take.
+3. `["screenshot", "/tmp/vt-01.png"]` (with `session` and `tab`) — confirm you are looking at the right page.
 
 For multi-step flows, use `["exec"]` with `stdin` instead of many separate calls. Helpers include `goto`, `snapshot`, `click`, `input`, `waitForNetworkIdle`, `waitForResponse`, `screenshot`, and `eval`. Read the browser-probe skill for the full list.
 

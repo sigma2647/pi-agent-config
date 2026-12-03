@@ -112,11 +112,12 @@ export default function (pi: ExtensionAPI) {
     name: "web_search",
     label: "Web Search",
     description:
-      "Search the web. Returns ranked titles, URLs and snippets, not page content; read a page with web_fetch.",
+      "Search the web. Returns ranked titles, URLs and snippets, not page content; read a page with web_fetch. " +
+      "This is a general index. For what is *inside* a platform — B站/知乎/小红书/微博/X/reddit/YouTube posts, videos, answers, 播放量/赞同数, 热榜, “大家怎么说”, 选型对比 — use the browser_probe tool with sercat item search instead; a SERP cannot show that content.",
     promptSnippet: "Search the web; returns titles, URLs and snippets",
     promptGuidelines: [
-      "When web_search snippets answer the question, answer from them. When you need details, web_fetch only the 1–2 most relevant results.",
-      "For Chinese-language, community or hot-topic queries, use `zhihu search <query>` via bash (JSON output; read fields with `jq`), or call web_search with `chain: [\"browser-probe\"]`.",
+      "Do not answer 选型/踩坑/对比/“大家怎么说”/热门/平台站内 from a SERP. Run `browser_probe` with `session: \"session-1\"` and args `[\"sercat\", \"<platform>\", \"item\", \"search\", query]` (omit `tab`) on the 2–3 platforms the question names (`sercat list` prints them: zhihu / bili / xhs / weibo / x / reddit / youtube / douyin / threads; 公众号 pure-HTTP uses `soqq` → `weixin item get`), then read the relevant items. `chain: [\"browser-probe\"]` is still a SERP, not site search.",
+      "For everything else: `web_search` already falls back from brave to browser-probe automatically. When snippets answer the question, answer from them; when you need details, web_fetch only the 1–2 most relevant results.",
     ],
     parameters: Type.Object({
       query: Type.String({ description: "The search query" }),

@@ -8,10 +8,10 @@
 
 | 档位 | 典型请求 | 工具调用 |
 |---|---|---|
-| 0 对话 | 问候、闲聊、概念或常识问题、对你上一条回复的追问 | 0 次。直接用文字回答。 |
+| 0 对话 | 问候、闲聊、稳定的概念/常识问题、对你上一条回复的追问（不含时效性信息、版本行为或需查证的外部事实） | 0 次。直接用文字回答。 |
 | 1 定点 | 用户点名了文件、函数、报错位置或具体改法 | 读点名的那一段 → 改 → 验证一次。 |
-| 2 定位 | 要改或要查的东西存在，但位置未知 | 先 `rg` 搜符号拿到 `文件:行号`，只读命中的那一段，最多再读它的直接调用方。 |
-| 3 调查 | 用户明确要求调查、对比、评估、搜集资料 | 先列要回答的问题，再并行发一批搜索，按下面的「停止条件」收手。 |
+| 2 定位 | 要改或要查的东西存在，但位置未知 | 有 `.codegraph/` 时先用 CodeGraph，否则先 `rg` 搜符号拿到 `文件:行号`，只读命中的那一段，最多再读它的直接调用方。 |
+| 3 调查 | 调查、对比、评估、搜集资料、站内口碑（「大家怎么说」/选型/踩坑）或时效性事实核查 | 先列要回答的问题，再并行发一批搜索，按下面的「停止条件」收手。 |
 
 上限：新读文件 ≤ 3 个，探索性工具调用 ≤ 5 次（写操作和验证不计）。档位 3 的上限是这个的两倍。
 
@@ -72,12 +72,14 @@
 ## 信息获取
 
 * 稳定的常识、语言特性、标准库用法：直接用自身知识回答，不搜索。
-* 接口、参数、版本行为拿不准：查文档、源码或实际运行一次，以结果为准。
-* 站内结构化内容用对应站点工具；需要渲染、登录或交互的页面用 `browser_probe`。入口边界和降级链以 pi-agent-config 的 `docs/browser-automation.md` 为准。
-* 一个浏览器会话里要对照多个页面时，每个 URL 用 `browser_probe ["tab","new","<url>"]`；`navigate` 只换掉当前 tab。循环 `navigate` 会把前面的页面全盖掉，截图不能替代活着的 tab。收尾跑 `tab` 把保留的页面列给用户。
-* GitHub 元数据用 `gh` CLI / API。
+* 时效性信息（近期动态、最新版本、价格、口碑）或接口/参数/版本行为拿不准：必须查证（归入档位 3 或定向查文档/源码/实测），不要按档位 0 靠旧记忆回答。
+* 路由边界（完整降级链见 `/home/lawrence/pi-agent-config/docs/browser-automation.md`）：
+  * **通用网页发现**：用 `web_search`（已内置 `brave → browser-probe` 强弱门控回退）。
+  * **站内搜索与社区口碑**：凡是 B站/知乎/小红书/微博/X/reddit/YouTube/抖音/公众号的内容、热榜、「大家怎么说」、多方案选型对比，直接用 `sercat`（不用 `web_search`），至少跑 2 个相关平台再下结论。在 pi 中优先调原生工具 `browser_probe`（传 `session: "session-1"`，不传 `tab`）；在无原生工具的 harness 中用 CLI `browser-probe --session session-1 sercat <p> item search "<query>"`。平台登录态只在 `session-1`，别的 session 是空 jar 会静默返回空结果。公众号纯 HTTP 路径可用 `sercat soqq item search` → `sercat weixin item get`（免开浏览器）。
+  * **搜完之后读正文**（选最轻的可行路径）：公开静态网页用 `web_fetch`；支持结构化读取的平台（B站/微博/reddit/公众号）直接用 `sercat <p> item get` / `comment list`；仅在需要 JS 渲染、登录态或交互时再用 `browser_probe`（复用 `session-1` 并指定独立 `tab` 避免抢用户焦点）。
+  * **GitHub 元数据**：用 `gh` CLI / `gh api`。
+* 仅当需要把多个页面**保留在浏览器里供用户人工对照**时，才逐个用 `tab new <url>` 打开，收尾跑 `tab` 把保留的页面列给用户；普通调研读完即止，不要无故开一堆新 tab。
 * 两个独立、权威、时效合格的来源结论一致，就停止搜索。
-* 估算工作量按工具调用次数和验证成本计算。你写代码的速度远超人类，不要用人类工时来衡量开发。
 
 ## Git
 
@@ -92,7 +94,7 @@
 
 ## 汇报
 
-按顺序写：
+执行/改动类任务（档位 1+）按顺序写（档位 0 对话和纯调研问题直接自然回答即可）：
 
 1. **结果**：成功、部分成功或未解决。
 2. **做了什么**：用白话概括关键改动。
@@ -108,8 +110,20 @@
 * 我不熟悉项目内部实现：先说「发生了什么、有什么影响、是否已解决」，再说技术原因。
 * 日志、堆栈、函数名只在对判断问题或下一步操作有用时才贴，贴最小片段。
 * 不确定性只在会实质影响结论时说明。
+* 估算工作量按工具调用次数和验证成本计算，不要用人类工时衡量开发。
 
 ## 代码结构
 
 * 单一知识源：需要同步变化的知识只能有一个归属地。
 * 只有同一知识的变化会迫使多处同步修改时才提取抽象；代码长得像不是理由。
+
+<!-- CODEGRAPH_START -->
+## CodeGraph
+
+In repositories indexed by CodeGraph (a `.codegraph/` directory exists at the repo root), reach for it BEFORE grep/find or reading files when you need to understand or locate code:
+
+- **MCP tool** (when available): `codegraph_explore` answers most code questions in one call — the relevant symbols' verbatim source plus the call paths between them, including dynamic-dispatch hops grep can't follow. Name a file or symbol in the query to read its current line-numbered source. If it's listed but deferred, load it by name via tool search.
+- **Shell** (always works): `codegraph explore "<symbol names or question>"` prints the same output.
+
+If there is no `.codegraph/` directory, skip CodeGraph entirely — indexing is the user's decision.
+<!-- CODEGRAPH_END -->
