@@ -144,10 +144,14 @@ def _matching_id(nodes: dict, prefix: str):
 
 
 def _leaf_id(records, prefix: str = None):
-    """Last written entry, or the one matching prefix."""
+    """Last written message entry (the model's active branch tip), or the
+    entry matching prefix."""
     nodes, _ = _graph(records)
     if prefix:
         return _matching_id(nodes, prefix)
+    for rec in reversed(records):
+        if rec.get("id") and rec.get("type") == "message":
+            return rec["id"]
     for rec in reversed(records):
         if rec.get("id"):
             return rec["id"]
@@ -166,9 +170,26 @@ def _root_path(nodes: dict, node_id: str) -> list:
 
 
 def _leaf_paths(nodes: dict, children: dict) -> list:
-    """Every root-to-leaf path, in file order."""
-    leaves = [rid for rid in nodes if not children.get(rid)]
-    return [_root_path(nodes, leaf) for leaf in leaves]
+    """Every root-to-leaf path, in file order. Dead ends that are not messages
+    (session header, stray settings records) are walked up to the nearest
+    message, then deduped, so they do not show up as empty branches."""
+    tips = []
+    for rid in nodes:
+        if children.get(rid):
+            continue
+        cur = rid
+        while cur in nodes and nodes[cur].get("type") != "message":
+            cur = nodes[cur].get("parentId")
+        if cur in nodes:
+            tips.append(cur)
+    paths = []
+    seen = set()
+    for tip in tips:
+        if tip in seen:
+            continue
+        seen.add(tip)
+        paths.append(_root_path(nodes, tip))
+    return paths
 
 
 def _render(s: S.SessionSummary, args) -> None:

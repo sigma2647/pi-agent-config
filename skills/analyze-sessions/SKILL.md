@@ -1,6 +1,6 @@
 ---
 name: analyze-sessions
-description: Analyze past pi agent sessions stored under ~/.pi/agent/sessions. Use when the user asks about cost (totals, per project, per model, per day), wants to mine prompting patterns from past prompts, view a specific past session, or search across session transcripts.
+description: Analyze past pi agent sessions stored under ~/.pi/agent/sessions. Use when the user asks about cost (totals, per project, per model, per day), wants to mine prompting patterns from past prompts, view a specific past session (compactly, or branch by branch), or search across session transcripts.
 ---
 
 # Analyze Sessions
@@ -89,9 +89,40 @@ python3 show_session.py --session 019e475b --include-subagents-content
 
 # Drop thinking entirely / show fewer chars
 python3 show_session.py --session 019e475b --max-thinking -1 --max-tool-output 800
+
+# Agent-facing skeleton: no thinking, tools one line each
+python3 show_session.py --latest --compact
+
+# A branched session: current branch (default) vs every branch
+python3 show_session.py --session 019e475b
+python3 show_session.py --session 019e475b --branches all
+
+# Render the branch that ends at a given entry (prefix ok)
+python3 show_session.py --session 019e475b --leaf 068c0114
 ```
 
 Each tool result is fenced with `…[N more chars elided]…` if truncated. Default truncations: tool output 2000, assistant text 4000, thinking 600. Pass `0` to a limit to disable it, `-1` to `--max-thinking` to omit thinking entirely.
+
+### Branches
+
+A session file is a tree, but records are appended in time order, so a branched
+session interleaves its branches. Rendering in file order mixes them, so
+`show_session.py` follows `parentId` instead:
+
+- **Default (`--branches active`)**: renders only the branch the model actually
+  sees, ending at the last message entry or at `--leaf`. Where the path passed a
+  fork, it prints `↪ alternate branch at this point: <id>`.
+- **`--branches all`**: renders each root-to-leaf branch as its own section
+  (`## Branch 1/2 · ends at <id>`). The shared prefix is repeated, so output grows.
+- Session headers and dead-end settings records are not treated as branches.
+
+### `--compact`
+
+For reading a session *into* a context window. Turns off thinking, clips
+assistant text to 800 chars, clips each tool result to its first line, and
+prints tool calls/results as single lines with a size hint. On a 155-message
+session it cuts 111 KB to 24 KB (≈4.5×). Explicit `--max-*` flags still win over
+its defaults.
 
 ### `search.py` — search across transcripts
 
@@ -134,6 +165,24 @@ Available on **all four scripts**:
 ### Subagent defaults
 - `cost.py`: **included** (totals = real spend)
 - `prompts.py`, `show_session.py`, `search.py`: **excluded** (a subagent's "user" message is a task description written by another agent, not your prompt)
+
+## Analysis workflow
+
+Reading a whole session into context is expensive and usually wrong. Work top-down:
+
+1. **Orient** — `cost.py --since 7d --by session` or `sessions.py` summaries tell you
+   which session matters. Cost, message count and error count are in the header of
+   every `show_session.py` output.
+2. **Skeleton** — `show_session.py --session <id> --compact`. Read this first; it
+   shows the shape of the work: what was asked, which tools ran, where it failed.
+3. **Drill** — re-run without `--compact`, or with `--max-tool-output 0`, only when
+   a specific step needs its full output.
+4. **Branches** — if the skeleton prints `↪ alternate branch`, the user explored
+   another path and came back. `--branches all` to see what was abandoned.
+
+Failure signals worth chasing: `isError` tool results (marked `❌ ERROR`), the same
+file read repeatedly, the same command retried with small variations, and long
+gaps between assistant messages.
 
 ## Common queries
 
