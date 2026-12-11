@@ -26,6 +26,8 @@ import {
 
 import { tryLoadEnv } from "../_common/tools/cli-helpers.ts";
 import { registerBackend, registerDefaultBackends, runChain, loadConfig, listBackends, FAST_OPTION_DESC } from "./chain.ts";
+import { detectSerCatHints } from "./operators.ts";
+import type { SerCatHint } from "./operators.ts";
 import type { BackendAttempt, SearchResult } from "./backends/types.ts";
 
 tryLoadEnv();
@@ -56,15 +58,16 @@ function formatResults(backend: string, results: SearchResult[]): string {
 // JSON variant for the pi-internal tool call path. Agents handle structured
 // JSON more reliably than markdown lists, and snippets often contain markdown
 // bytes that confuse downstream parsers. Human surfaces use `formatResults()`.
-function formatResultsJson(backend: string, results: SearchResult[]): string {
-  return JSON.stringify({ ok: true, backend, count: results.length, results }, null, 2);
+function formatResultsJson(backend: string, results: SearchResult[], sercatHint: SerCatHint[] = []): string {
+  return JSON.stringify({ ok: true, backend, count: results.length, results, sercat_hint: sercatHint }, null, 2);
 }
 
-function formatFailureJson(query: string, attempts: BackendAttempt[]): string {
+function formatFailureJson(query: string, attempts: BackendAttempt[], sercatHint: SerCatHint[] = []): string {
   return JSON.stringify(
     {
       ok: false,
       query,
+      sercat_hint: sercatHint,
       attempts: attempts.map((a) => ({
         name: a.name,
         kind: a.status.kind,
@@ -113,10 +116,13 @@ export default function (pi: ExtensionAPI) {
     label: "Web Search",
     description:
       "Search the web. Returns ranked titles, URLs and snippets, not page content; read a page with web_fetch. " +
-      "This is a general index. For what is *inside* a platform — B站/知乎/小红书/微博/X/reddit/YouTube posts, videos, answers, 播放量/赞同数, 热榜, “大家怎么说”, 选型对比 — use the browser_probe tool with sercat item search instead; a SERP cannot show that content.",
+      "This is a general index. For what is *inside* a platform — B站/知乎/小红书/微博/X/reddit/YouTube posts, videos, answers, 播放量/赞同数, 热榜, “大家怎么说”, 选型对比 — use the browser_probe tool with sercat item search instead; a SERP cannot show that content. " +
+      "Brave search operators are supported inside the query: site:, ext:, filetype:, intitle:, inbody:, inpage:, lang:, loc:, +term, -term, \"exact phrase\", and uppercase AND / OR / NOT. Multiple site: clauses must be OR-grouped (site:a.com OR site:b.com), never bare-juxtaposed.",
     promptSnippet: "Search the web; returns titles, URLs and snippets",
     promptGuidelines: [
       "Do not answer 选型/踩坑/对比/“大家怎么说”/热门/平台站内 from a SERP. Run `browser_probe` with `session: \"session-1\"` and args `[\"sercat\", \"<platform>\", \"item\", \"search\", query]` (omit `tab`) on the 2–3 platforms the question names (`sercat list` prints them: zhihu / bili / xhs / weibo / x / reddit / youtube / douyin / threads; 公众号 pure-HTTP uses `soqq` → `weixin item get`), then read the relevant items. `chain: [\"browser-probe\"]` is still a SERP, not site search.",
+      "When the tool result carries sercat_hint, that is a suggestion only, not an answer. For platform-internal content, call `browser_probe` with `session: \"session-1\"` (omit `tab`) using the hint's exact args on at least 2 platforms when several are hinted, then read the relevant items; do not answer those questions from the SERP. For the weixin hint the args already use `soqq` (pure HTTP, no session needed) — read hits with `sercat weixin item get <url>`.",
+      "Brave operators go in the query itself: `site:docs.python.org python \"asyncio\" intitle:documentation`, `climate change filetype:pdf site:edu intitle:2024`. Write AND / OR / NOT in uppercase; group several site: clauses with OR.",
       "For everything else: `web_search` already falls back from brave to browser-probe automatically. When snippets answer the question, answer from them; when you need details, web_fetch only the 1–2 most relevant results.",
     ],
     parameters: Type.Object({
@@ -163,6 +169,7 @@ export default function (pi: ExtensionAPI) {
       });
 
       const effectiveSignal = signal ?? new AbortController().signal;
+      const hints = detectSerCatHints(params.query);
       const result = await runChain(params.query, effectiveSignal, {
         chain: params.chain,
         fast: params.fast,
@@ -174,9 +181,9 @@ export default function (pi: ExtensionAPI) {
       // payload.
       let text: string;
       if (result.kind === "ok") {
-        text = formatResultsJson(result.backend, result.results);
+        text = formatResultsJson(result.backend, result.results, hints);
       } else {
-        text = formatFailureJson(params.query, result.attempts);
+        text = formatFailureJson(params.query, result.attempts, hints);
       }
 
       const truncation = truncateHead(text, {
@@ -192,6 +199,7 @@ export default function (pi: ExtensionAPI) {
         content: [{ type: "text", text: output }],
         details: {
           query: params.query,
+          sercat_hint: hints,
           fast: params.fast ?? false,
           chain: result.kind === "ok" ? result.backend : "FAILED",
           attempts: result.attempts.map((a) => ({
@@ -211,11 +219,19 @@ export default function (pi: ExtensionAPI) {
         ctx.ui.notify("Usage: /web-search <query>", "warning");
         return;
       }
+      const hints = detectSerCatHints(args);
       const result = await runChain(args, ctx.signal ?? new AbortController().signal);
-      const text =
+      let text =
         result.kind === "ok"
           ? formatResults(result.backend, result.results)
           : formatFailure(args, result.attempts);
+      if (hints.length > 0) {
+        text +=
+          "\nSerCat hint (suggestion only — run browser_probe, do not answer from the SERP):\n" +
+          hints
+            .map((h) => `  - ${h.platform}: browser_probe session "session-1", args ${JSON.stringify(h.args)}${h.note ? ` — ${h.note}` : ""}`)
+            .join("\n");
+      }
 
       const truncation = truncateHead(text, {
         maxLines: DEFAULT_MAX_LINES,

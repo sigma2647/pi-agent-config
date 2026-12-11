@@ -1,5 +1,6 @@
 #!/usr/bin/env -S NODE_USE_ENV_PROXY=1 node --experimental-strip-types --no-warnings
 import { registerDefaultBackends, runChain, loadConfig, listBackends } from "./chain.ts";
+import { detectSerCatHints } from "./operators.ts";
 import { tryLoadEnv } from "../_common/tools/cli-helpers.ts";
 
 tryLoadEnv();
@@ -149,9 +150,10 @@ const result = await runChain(query, ctrl.signal, {
 	fast,
 	proxy,
 });
+const sercatHint = detectSerCatHints(query);
 
 if (format === "json") {
-	console.log(JSON.stringify(result, null, 2));
+	console.log(JSON.stringify({ ...result, sercat_hint: sercatHint }, null, 2));
 	process.exit(result.kind === "ok" ? 0 : 1);
 }
 
@@ -163,6 +165,12 @@ if (result.kind === "ok") {
 		if (r.snippet) console.log(`   ${r.snippet}`);
 		console.log();
 	});
+	if (sercatHint.length > 0) {
+		console.error("SerCat hint (suggestion only — run browser_probe):");
+		for (const h of sercatHint) {
+			console.error(`  - ${h.platform}: browser_probe session "session-1", args ${JSON.stringify(h.args)}${h.note ? ` — ${h.note}` : ""}`);
+		}
+	}
 } else {
 	console.error(`Web search failed for "${query}". Backends tried:`);
 	for (const a of result.attempts) {
