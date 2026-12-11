@@ -2,6 +2,16 @@
 
 规则只有一份，就在这里。所有 harness（pi / dsh / Codex / Claude Code）都读这个文件。
 
+
+## 工具 
+
+browser-probe
+sercat
+codemode
+fd
+rg
+
+
 ## 第一步：判断任务档位
 
 每次收到消息，先判断属于哪一档，再按该档的上限行动。拿不准时选更低的一档。
