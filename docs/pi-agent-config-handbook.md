@@ -50,8 +50,9 @@ extensions/
 │   ├── history.ts       ← session sources (live branch + same-cwd sessions)
 │   ├── prompts.ts       ← session entries → prompts (pure)
 │   └── search.ts        ← fuzzy matching + panel rendering (pure)
-├── auto-title/          ← Chinese session title (pi session name + herdr tab name)
-│   └── index.ts         ← title generation, herdr tab renaming
+├── auto-title/          ← session title (pi session name + herdr-app / herdr tab name)
+│   ├── index.ts         ← pi hooks (first-prompt draft, LLM summary, host tab/pane sync)
+│   └── core.ts          ← pure config, width/prompt truncation, git-root label, ls parser
 └── _common/             ← shared utilities (playwright resolver, CLI helpers)
 ```
 

@@ -1,20 +1,18 @@
 /**
- * Auto Title — 用一句中文短标题总结对话，写进 pi 的会话名。
- *
- * pi 把会话名写进终端标题（`π - 名字 - 目录`），herdr 的 tab 不会自己读它，只有
- * `herdr tab rename` 能改 tab 名。所以在 herdr 里跑时，这个扩展顺手把 tab 名也改成会话名；
- * 不在 herdr 里（没有 HERDR_TAB_ID）就只写会话名，别的都不做。
+ * Auto Title — 自动维护 pi 会话名，并在 herdr-app / herdr 里同步 tab（或分屏 pane）名称。
  *
  * 行为：
- * - 挂 `agent_settled`（一轮彻底结束、不会被自动续跑时触发）。aborted 的那轮跳过。
- * - 第一次生成：会话里还没有本扩展的记录时，第一轮结束就生成。
- * - 之后刷新：距上次生成累计新增 `refreshTokens` 个 token（每轮 assistant 的
- *   usage.totalTokens 之和，含输入与输出）才重新生成。
- * - 保护手改：当前会话名跟本扩展上次写的对不上，说明是人手改的，就不再自动更新。
- *   会话一开始就带名字（`pi -n xxx`）同样不碰。
- * - 生成失败、模型没配、名字没变化：都静默返回，不动旧标题，不刷屏。
- * - `/retitle` 手动强制重算一次（会覆盖手改的名字）。
- * - tab 名：生成新名字、恢复会话、退出时各同步一次；人手改过的 tab 名不碰。
+ * - 首条消息即时占位：用户在 `before_agent_start` 发出第一条消息时（优先取 `input` 捕获的
+ *   未展开原文），立刻清洗并截断写入会话名与 tab 名，不等第一轮跑完，零延迟、不消耗模型。
+ * - 第一轮结束总结：`agent_settled`（非 aborted）时，若当前仍是首条消息占位或尚未命名，
+ *   调用当前会话模型总结为精炼短标题替换它。
+ * - 后续刷新：距上次模型总结累计新增 `refreshTokens` 个 token 才重新总结。
+ * - 目录后缀：同步到 herdr-app / herdr tab 名时，默认自动附加项目目录名（优先 git root，
+ *   否则当前 cwd 目录名），格式为 `标题 · 目录名`。会话名本身保持纯净，避免与 pi 终端标题重复。
+ * - 保护手改：人手改过的会话名（`/name` 或 `pi -n`）和手改过的 tab 名不自动覆盖；
+ *   在 pi 内手动 `/name` 改名时会顺手同步一次 tab 名。
+ * - 退出还原：退出 pi 或切换到无名新会话时，将本扩展改过的 tab/pane 还原为未命名状态。
+ * - `/retitle`：手动强制重算一次（会覆盖手改的名字）。
  *
  * 只注册命令，不注册工具：它是给人用的，不是给模型调的。
  */
@@ -27,20 +25,24 @@ import type {
 	ExtensionAPI,
 	ExtensionContext,
 } from "@earendil-works/pi-coding-agent";
-
-/** 会话里记录「上次写到会话名的标题」的条目类型。 */
-const MARKER = "auto-title";
-
-const DEFAULTS = {
-	/** 距上次生成累计新增多少 token 后刷新标题。 */
-	refreshTokens: 20_000,
-	/** 标题字数上限（中文按字算）。 */
-	maxChars: 8,
-	/** 喂给模型的对话摘录长度上限（字符）。 */
-	excerptChars: 6_000,
-};
-
-type Config = typeof DEFAULTS;
+import {
+	MARKER,
+	type Config,
+	type HerdrAppLocation,
+	type HerdrAppLsResult,
+	type MarkerData,
+	type RawConfig,
+	type TitleSource,
+	canRenameLabel,
+	cleanTitle,
+	extractPromptTitle,
+	findHerdrAppLocation,
+	formatTabName,
+	parseConfig,
+	problemOf,
+	projectFolderName,
+	titlePrompt,
+} from "./core.ts";
 
 /**
  * 读 `$PI_CODING_AGENT_DIR/extensions/auto-title.json`，缺文件或字段就用默认值。
@@ -51,22 +53,12 @@ function loadConfig(): Config {
 		process.env.PI_CODING_AGENT_DIR ?? join(homedir(), ".pi", "agent");
 	const file = join(agentDir, "extensions", "auto-title.json");
 	try {
-		if (!existsSync(file)) return { ...DEFAULTS };
-		const raw = JSON.parse(readFileSync(file, "utf8")) as Partial<Config>;
-		return {
-			refreshTokens: positive(raw.refreshTokens, DEFAULTS.refreshTokens),
-			maxChars: positive(raw.maxChars, DEFAULTS.maxChars),
-			excerptChars: positive(raw.excerptChars, DEFAULTS.excerptChars),
-		};
+		if (!existsSync(file)) return parseConfig(undefined);
+		const raw = JSON.parse(readFileSync(file, "utf8")) as RawConfig;
+		return parseConfig(raw);
 	} catch {
-		return { ...DEFAULTS };
+		return parseConfig(undefined);
 	}
-}
-
-function positive(value: unknown, fallback: number): number {
-	return typeof value === "number" && Number.isFinite(value) && value > 0
-		? value
-		: fallback;
 }
 
 /** 设 PI_AUTO_TITLE_DEBUG=1 才输出，用来查「为什么标题没变」。 */
@@ -96,23 +88,36 @@ type SessionRow = {
 	type?: unknown;
 	customType?: unknown;
 	data?: unknown;
-	message?: { role?: unknown; content?: unknown; usage?: { totalTokens?: unknown } };
+	message?: {
+		role?: unknown;
+		content?: unknown;
+		usage?: { totalTokens?: unknown };
+	};
 };
 
 function rows(ctx: ExtensionContext): SessionRow[] {
 	return ctx.sessionManager.getEntries() as unknown as SessionRow[];
 }
 
+type MarkerRecord = {
+	index: number;
+	name: string;
+	tabName?: string;
+	/** 兼容历史会话：旧记录没有 source 字段，按已由模型总结处理。 */
+	source: TitleSource;
+};
+
 /** 找本扩展最后一次写入的标题记录，返回它在条目里的下标。 */
-function lastMarker(
-	ctx: ExtensionContext,
-): { index: number; name: string } | undefined {
+function lastMarker(ctx: ExtensionContext): MarkerRecord | undefined {
 	const all = rows(ctx);
 	for (let i = all.length - 1; i >= 0; i -= 1) {
 		const row = all[i];
 		if (row.type !== "custom" || row.customType !== MARKER) continue;
-		const name = (row.data as { name?: unknown } | undefined)?.name;
-		return { index: i, name: typeof name === "string" ? name : "" };
+		const data = row.data as Partial<MarkerData> | undefined;
+		const name = typeof data?.name === "string" ? data.name : "";
+		const tabName = typeof data?.tabName === "string" ? data.tabName : undefined;
+		const source: TitleSource = data?.source === "prompt" ? "prompt" : "llm";
+		return { index: i, name, tabName, source };
 	}
 	return undefined;
 }
@@ -145,39 +150,6 @@ function excerpt(ctx: ExtensionContext, limit: number): string {
 	const tail = joined.slice(-Math.floor(limit * 0.8));
 	const head = joined.slice(0, limit - tail.length);
 	return `${head}\n\n……（中间省略）……\n\n${tail}`;
-}
-
-/** 去掉引号、句末标点、markdown 记号。 */
-function cleanTitle(raw: string): string | undefined {
-	const cleaned = raw
-		.split("\n")[0]
-		.replace(/[`*_#>]/g, "")
-		.replace(/^[\s「『“”"'《》【】\[(]+/, "")
-		.replace(/[\s」』“”"'《》【】\])]+$/, "")
-		.replace(/[。.，,、；;：:！!？?~～-]+$/, "")
-		.trim();
-	return cleaned || undefined;
-}
-
-/** 标题不合格的原因，合格返回 undefined。 */
-function problemOf(title: string, cfg: Config): string | undefined {
-	if (/[A-Za-z]/.test(title)) return "混进了英文字母，换成中文说法";
-	const chars = Array.from(title).length;
-	if (chars > cfg.maxChars) {
-		return `${chars} 个字，超过上限 ${cfg.maxChars}，删掉次要的词`;
-	}
-	return undefined;
-}
-
-function titlePrompt(cfg: Config): string {
-	return [
-		"给一段编程对话写标题。标题显示在终端 tab 上，让人一眼认出这个会话在干什么。",
-		`它是一句极短的任务简报：动词加对象，只说当前的主要目标，不超过 ${cfg.maxChars} 个字。`,
-		"不写过程、结论、进展，不加修饰词。",
-		"只用中文，英文术语换成中文说法。",
-		"只输出标题本身，不加引号、标点或解释。",
-		"例：修复标题截断、加听写热键、排查搜索超时。",
-	].join("\n");
 }
 
 /** 用当前会话模型生成标题；不合格就带上原因重试一次，仍不合格返回 undefined。 */
@@ -223,40 +195,65 @@ async function generateTitle(
 	return undefined;
 }
 
-// ------------------------------------------------------------------ herdr
+// ------------------------------------------------------------------ 终端宿主（herdr-app / 旧 herdr）
 
-/** herdr 注入的当前 tab 和 workspace；不在 herdr 里跑时是 undefined。 */
-function herdrTarget(): { tab: string; workspace: string } | undefined {
+function execCli(bin: string, args: string[]): string | undefined {
+	try {
+		return String(
+			execFileSync(bin, args, {
+				encoding: "utf8",
+				stdio: ["ignore", "pipe", "ignore"],
+				// 同步调用会挡住 TUI，所以设置较短超时，宁可早点失败。
+				timeout: 2_000,
+			}),
+		);
+	} catch (error) {
+		debug(`${bin} ${args.slice(0, 2).join(" ")} 失败：${(error as Error).message}`);
+		return undefined;
+	}
+}
+
+/** 优先适配 herdr-app（通过 HC_TERMINAL_ID 检测）。 */
+function herdrAppTerminalId(): string | undefined {
+	const id = process.env.HC_TERMINAL_ID?.trim();
+	return id || undefined;
+}
+
+function herdrApp(args: string[]): string | undefined {
+	return execCli(process.env.HERDR_APP_BIN_PATH ?? "herdr-app", args);
+}
+
+function herdrAppLocation(): HerdrAppLocation | undefined {
+	const terminalId = herdrAppTerminalId();
+	if (!terminalId) return undefined;
+	const raw = herdrApp(["ls"]);
+	if (!raw) return undefined;
+	try {
+		const parsed = JSON.parse(raw) as HerdrAppLsResult;
+		return findHerdrAppLocation(parsed, terminalId);
+	} catch (error) {
+		debug(`解析 herdr-app ls 失败：${(error as Error).message}`);
+		return undefined;
+	}
+}
+
+/** 旧 TUI herdr 兼容（通过 HERDR_TAB_ID + HERDR_WORKSPACE_ID 检测）。 */
+function legacyHerdrTarget(): { tab: string; workspace: string } | undefined {
 	const tab = process.env.HERDR_TAB_ID;
 	const workspace = process.env.HERDR_WORKSPACE_ID;
 	return tab && workspace ? { tab, workspace } : undefined;
 }
 
-/** 跑一条 herdr 命令并返回 stdout；失败返回 undefined（不改标题，不刷屏）。 */
-function herdr(args: string[]): string | undefined {
-	try {
-		return String(
-			execFileSync(process.env.HERDR_BIN_PATH ?? "herdr", args, {
-				encoding: "utf8",
-				stdio: ["ignore", "pipe", "ignore"],
-				// 同步调用会挡住 TUI，所以宁可早点失败。
-				timeout: 2_000,
-			}),
-		);
-	} catch (error) {
-		debug(`herdr ${args.slice(0, 2).join(" ")} 失败：${(error as Error).message}`);
-		return undefined;
-	}
+function legacyHerdr(args: string[]): string | undefined {
+	return execCli(process.env.HERDR_BIN_PATH ?? "herdr", args);
 }
 
-/**
- * 当前 tab 的标签，以及它在 workspace 里的序号 —— herdr 的默认标签就是序号，
- * 所以这个序号既是「没被改过」的判据，也是退出时要还回去的值。
- */
-function tabState(): { tab: string; label: string; number: string } | undefined {
-	const target = herdrTarget();
+function legacyTabState():
+	| { tab: string; label: string; number: string }
+	| undefined {
+	const target = legacyHerdrTarget();
 	if (!target) return undefined;
-	const raw = herdr(["tab", "list", "--workspace", target.workspace]);
+	const raw = legacyHerdr(["tab", "list", "--workspace", target.workspace]);
 	if (!raw) return undefined;
 	try {
 		const tabs =
@@ -273,31 +270,239 @@ function tabState(): { tab: string; label: string; number: string } | undefined 
 			number: String(index + 1),
 		};
 	} catch (error) {
-		debug(`解析 tab list 失败：${(error as Error).message}`);
+		debug(`解析 herdr tab list 失败：${(error as Error).message}`);
 		return undefined;
 	}
 }
 
-/**
- * 把当前 tab 改名。只在 herdr 的默认数字、本扩展上次写的名字（`mine`）上改，
- * 人手改过的名字不动。
- */
-function nameTab(want: string, mine?: string): void {
-	const state = tabState();
-	if (!state || state.label === want) return;
-	if (state.label !== state.number && state.label !== mine) {
-		debug(`跳过：tab 名 "${state.label}" 不是本扩展写的`);
-		return;
+type HostTargetKind = "tab" | "pane";
+
+/** 维护本进程内同步到宿主（herdr-app 或旧 herdr）的标签状态。 */
+function createHostSync() {
+	let lastWrittenLabel: string | undefined;
+	let lastTargetKind: HostTargetKind | undefined;
+
+	function mineSet(extra: (string | undefined)[]): Set<string> {
+		const set = new Set<string>();
+		if (lastWrittenLabel) set.add(lastWrittenLabel);
+		for (const item of extra) {
+			if (item) set.add(item);
+		}
+		return set;
 	}
-	if (herdr(["tab", "rename", state.tab, want]) !== undefined) {
-		debug(`已改 tab 名：${want}`);
+
+	function rename(
+		want: string,
+		extraMine: (string | undefined)[] = [],
+		force = false,
+	): boolean {
+		const knownMine = mineSet(extraMine);
+
+		// 1. 优先 herdr-app
+		if (herdrAppTerminalId()) {
+			const loc = herdrAppLocation();
+			if (!loc) return false;
+			// 同 tab 分屏多个终端时只改当前 pane，不抢占整个 tab 名。
+			const usePane = loc.terminalCount > 1;
+			if (usePane) {
+				if (loc.paneName === want) {
+					lastWrittenLabel = want;
+					lastTargetKind = "pane";
+					return true;
+				}
+				if (
+					!force &&
+					!canRenameLabel(loc.paneName, ["Pi", "pi"], knownMine)
+				) {
+					debug(`跳过：herdr-app pane 名 "${loc.paneName}" 不是本扩展写的`);
+					return false;
+				}
+				const ok =
+					herdrApp([
+						"do",
+						"pane.rename",
+						"--pane",
+						loc.paneId,
+						"--name",
+						want,
+					]) !== undefined;
+				if (ok) {
+					lastWrittenLabel = want;
+					lastTargetKind = "pane";
+					debug(`已改 herdr-app pane 名：${want}`);
+				}
+				return ok;
+			}
+
+			if (loc.tabName === want) {
+				lastWrittenLabel = want;
+				lastTargetKind = "tab";
+				return true;
+			}
+			if (
+				!force &&
+				!canRenameLabel(loc.tabName, [loc.tabNumber, "Pi", "pi"], knownMine)
+			) {
+				debug(`跳过：herdr-app tab 名 "${loc.tabName}" 不是本扩展写的`);
+				return false;
+			}
+			const ok =
+				herdrApp([
+					"do",
+					"tab.rename",
+					"--id",
+					loc.tabId,
+					"--name",
+					want,
+				]) !== undefined;
+			if (ok) {
+				lastWrittenLabel = want;
+				lastTargetKind = "tab";
+				debug(`已改 herdr-app tab 名：${want}`);
+			}
+			return ok;
+		}
+
+		// 2. 兼容旧 TUI herdr
+		const state = legacyTabState();
+		if (!state) return false;
+		if (state.label === want) {
+			lastWrittenLabel = want;
+			lastTargetKind = "tab";
+			return true;
+		}
+		if (!force && !canRenameLabel(state.label, [state.number], knownMine)) {
+			debug(`跳过：herdr tab 名 "${state.label}" 不是本扩展写的`);
+			return false;
+		}
+		const ok = legacyHerdr(["tab", "rename", state.tab, want]) !== undefined;
+		if (ok) {
+			lastWrittenLabel = want;
+			lastTargetKind = "tab";
+			debug(`已改 herdr tab 名：${want}`);
+		}
+		return ok;
 	}
+
+	function restore(extraMine: (string | undefined)[] = []): void {
+		const knownMine = mineSet(extraMine);
+		if (knownMine.size === 0) return;
+
+		if (herdrAppTerminalId()) {
+			const loc = herdrAppLocation();
+			if (!loc) return;
+			const shouldRestorePane =
+				lastTargetKind === "pane" ||
+				(loc.terminalCount > 1 &&
+					Boolean(loc.paneName && knownMine.has(loc.paneName)));
+			if (shouldRestorePane) {
+				if (loc.paneName && knownMine.has(loc.paneName)) {
+					if (
+						herdrApp([
+							"do",
+							"pane.rename",
+							"--pane",
+							loc.paneId,
+							"--name",
+							"",
+						]) !== undefined
+					) {
+						debug("已还原 herdr-app pane 名为未命名");
+					}
+				}
+				lastWrittenLabel = undefined;
+				lastTargetKind = undefined;
+				return;
+			}
+
+			if (loc.tabName && knownMine.has(loc.tabName)) {
+				if (
+					herdrApp([
+						"do",
+						"tab.rename",
+						"--id",
+						loc.tabId,
+						"--name",
+						"",
+					]) !== undefined
+				) {
+					debug("已还原 herdr-app tab 名为未命名");
+				}
+			}
+			lastWrittenLabel = undefined;
+			lastTargetKind = undefined;
+			return;
+		}
+
+		const state = legacyTabState();
+		if (state && knownMine.has(state.label)) {
+			if (
+				legacyHerdr(["tab", "rename", state.tab, state.number]) !== undefined
+			) {
+				debug(`已还原 herdr tab 名为序号：${state.number}`);
+			}
+		}
+		lastWrittenLabel = undefined;
+		lastTargetKind = undefined;
+	}
+
+	return { rename, restore };
 }
 
 export default function activate(pi: ExtensionAPI): void {
 	const cfg = loadConfig();
+	const host = createHostSync();
 
-	async function retitle(ctx: ExtensionContext, force: boolean): Promise<string | undefined> {
+	/** 仅在 TUI 交互模式下同步宿主 tab/pane，避免 pi -p 或后台 subagent 误改宿主标题。 */
+	let isTui = false;
+	/** 捕获用户在模板展开前的原始输入，供 before_agent_start 首条占位使用。 */
+	let pendingInputText: string | undefined;
+	/** 区分本扩展写入的 setSessionName 与用户在 pi 内手动 /name。 */
+	let writingSessionName = false;
+
+	function currentCwd(ctx?: ExtensionContext): string {
+		try {
+			return ctx?.sessionManager?.getCwd?.() || ctx?.cwd || process.cwd();
+		} catch {
+			return process.cwd();
+		}
+	}
+
+	function buildTabName(title: string, ctx?: ExtensionContext): string {
+		const folder = cfg.includeFolder
+			? projectFolderName(currentCwd(ctx))
+			: undefined;
+		return formatTabName(title, folder, cfg.includeFolder);
+	}
+
+	function applySessionTitle(
+		name: string,
+		tabName: string,
+		source: TitleSource,
+		extraMine: (string | undefined)[],
+		forceHost = false,
+	): void {
+		writingSessionName = true;
+		try {
+			pi.setSessionName(name);
+		} finally {
+			writingSessionName = false;
+		}
+		pi.appendEntry(MARKER, {
+			name,
+			tabName,
+			source,
+		} satisfies MarkerData);
+		debug(`已写入会话名（${source}）：${name}（tab：${tabName}）`);
+		if (isTui) {
+			host.rename(tabName, extraMine, forceHost);
+		}
+	}
+
+	async function retitle(
+		ctx: ExtensionContext,
+		force: boolean,
+	): Promise<string | undefined> {
 		const last = lastMarker(ctx);
 		const current = pi.getSessionName();
 
@@ -307,10 +512,15 @@ export default function activate(pi: ExtensionAPI): void {
 				debug(`跳过：会话名 "${current}" 不是本扩展写的（手改或 -n 起的）`);
 				return undefined;
 			}
-			const spent = last ? tokensSince(ctx, last.index) : 0;
-			if (last && spent < cfg.refreshTokens) {
-				debug(`跳过：距上次生成只用了 ${spent} token（阈值 ${cfg.refreshTokens}）`);
-				return undefined;
+			// 上次只是首条消息原文占位时，第一轮结束直接总结升级，不等 token 阈值。
+			if (last && last.source === "llm") {
+				const spent = tokensSince(ctx, last.index);
+				if (spent < cfg.refreshTokens) {
+					debug(
+						`跳过：距上次总结只用了 ${spent} token（阈值 ${cfg.refreshTokens}）`,
+					);
+					return undefined;
+				}
 			}
 		}
 
@@ -319,19 +529,64 @@ export default function activate(pi: ExtensionAPI): void {
 			debug("跳过：模型没给出可用标题");
 			return undefined;
 		}
-		if (name === last?.name) {
+		const tabName = buildTabName(name, ctx);
+
+		// 如果已经总结过且标题与 tab 名都未变化，跳过重复写入。
+		if (
+			!force &&
+			last?.source === "llm" &&
+			name === last.name &&
+			tabName === (last.tabName ?? last.name)
+		) {
 			debug(`跳过：标题没变（${name}）`);
 			return undefined;
 		}
 
-		pi.setSessionName(name);
-		pi.appendEntry(MARKER, { name });
-		debug(`已写入会话名：${name}`);
-		nameTab(name, last?.name);
+		applySessionTitle(
+			name,
+			tabName,
+			"llm",
+			[last?.tabName, last?.name, current],
+			force,
+		);
 		return name;
 	}
 
+	// 记录用户敲入的原始消息文本（展开前），避免斜杠模板展开后污染首条占位标题。
+	pi.on("input", (event) => {
+		if (event.streamingBehavior === undefined) {
+			pendingInputText = event.text;
+		}
+		return { action: "continue" as const };
+	});
+
+	// 用户发出首条消息的瞬间：直接用原文清洗截断作为即时占位标题。
+	pi.on("before_agent_start", (event, ctx) => {
+		if (ctx.mode === "tui") isTui = true;
+		const rawInput = pendingInputText;
+		pendingInputText = undefined;
+
+		if (event.messageType !== "user") return;
+		if (lastMarker(ctx)) return;
+		const existing = pi.getSessionName();
+		if (existing !== undefined) {
+			debug(`跳过首条占位：会话已有名字 "${existing}"`);
+			return;
+		}
+
+		const sourceText = rawInput?.trim() ? rawInput : event.prompt;
+		const draft = extractPromptTitle(sourceText, cfg.promptMaxWidth);
+		if (!draft) {
+			debug("跳过首条占位：未能提取有效文字");
+			return;
+		}
+
+		const tabName = buildTabName(draft, ctx);
+		applySessionTitle(draft, tabName, "prompt", []);
+	});
+
 	pi.on("agent_settled", async (event, ctx) => {
+		if (ctx.mode === "tui") isTui = true;
 		if (event.aborted) {
 			debug("跳过：这一轮是 aborted");
 			return;
@@ -345,22 +600,50 @@ export default function activate(pi: ExtensionAPI): void {
 		}
 	});
 
-	// 恢复会话、或 herdr 重启后 tab 名会退回数字，这里补一次。
-	pi.on("session_start", async () => {
-		const name = pi.getSessionName();
-		if (name) nameTab(name);
+	// 用户在 pi 内用 /name 手动改名时，顺手把 tab 名也同步更新。
+	pi.on("session_info_changed", (event, ctx) => {
+		if (writingSessionName) return;
+		if (ctx.mode === "tui") isTui = true;
+		if (!isTui) return;
+
+		const last = lastMarker(ctx);
+		const extraMine = [last?.tabName, last?.name];
+		if (event.name) {
+			host.rename(buildTabName(event.name, ctx), extraMine);
+		} else {
+			host.restore(extraMine);
+		}
 	});
 
-	// pi 退出后 tab 会留着旧名字，改回序号。
-	pi.on("session_shutdown", async () => {
+	// 恢复会话、切换会话或 herdr-app 重启后，补同步一次 tab 名；切到无名新会话则还原。
+	pi.on("session_start", (_event, ctx) => {
+		pendingInputText = undefined;
+		isTui = ctx.mode === "tui";
+		if (!isTui) return;
+
 		const name = pi.getSessionName();
-		const state = tabState();
-		if (name && state && state.label === name) nameTab(state.number, name);
+		const last = lastMarker(ctx);
+		const extraMine = [last?.tabName, last?.name];
+		if (name) {
+			host.rename(buildTabName(name, ctx), extraMine);
+		} else {
+			host.restore(extraMine);
+		}
+	});
+
+	// pi 退出后还原为未命名，免得 tab 留着旧会话名。
+	pi.on("session_shutdown", (_event, ctx) => {
+		if (!isTui) return;
+		const name = pi.getSessionName();
+		const last = lastMarker(ctx);
+		const derived = name ? buildTabName(name, ctx) : undefined;
+		host.restore([last?.tabName, last?.name, derived, name]);
 	});
 
 	pi.registerCommand("retitle", {
-		description: "重新生成中文短标题并写入会话名（会覆盖手改的名字）",
+		description: "重新生成中文短标题并同步会话名与 tab 名（会覆盖手改的名字）",
 		handler: async (_args, ctx) => {
+			if (ctx.mode === "tui") isTui = true;
 			try {
 				const name = await retitle(ctx, true);
 				ctx.ui.notify(
