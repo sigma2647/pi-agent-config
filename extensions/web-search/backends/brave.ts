@@ -212,7 +212,7 @@ export const braveBackend: Backend = {
 
     const url =
       `https://api.search.brave.com/res/v1/web/search` +
-      `?q=${encodeURIComponent(query)}&count=10`;
+      `?q=${encodeURIComponent(query)}&count=10&operators=true`;
 
     const { fetchFn, dispatcher } = await getProxyFetch(opts?.proxy);
     const init: RequestInit & { dispatcher?: unknown } = {

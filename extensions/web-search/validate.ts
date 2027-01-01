@@ -1,6 +1,7 @@
 // validate.ts
 
 import type { SearchResult } from "./backends/types.ts";
+import { parseBraveOperators } from "./operators.ts";
 
 const STOPWORDS = new Set([
   "a", "an", "the", "and", "or", "of", "in", "to", "for", "is", "on",
@@ -29,7 +30,10 @@ function bigrams(run: string): string[] {
 }
 
 export function extractTokens(query: string): string[] {
-  const trimmed = query.trim().toLowerCase();
+  // Strip Brave operators first: `site:github.com` must not contribute
+  // "site" / "github" / "com" as topical tokens. Content-operator values
+  // (intitle:/inbody:/inpage:, +term, "phrase") are kept in coreQuery.
+  const trimmed = parseBraveOperators(query).coreQuery.trim().toLowerCase();
   if (!trimmed) return [];
 
   const tokens: string[] = [];
